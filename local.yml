@@ -4,6 +4,8 @@
 # No secrets in this repo: agent installers are fetched from the client's
 # own portal URL (passed in as portal_url), and those installers already
 # carry the pre-shared key / enrollment password / per-client Fleet secret.
+# The NetBird setup key is the exception: it is fetched from the portal at
+# run time (netbird/setup-key.txt) and never stored in this repo.
 - name: Haven Blueshore Pulse baseline
   hosts: localhost
   connection: local
@@ -29,6 +31,10 @@
     - name: Ensure Fleet fleetd is installed and running
       ansible.builtin.include_role:
         name: fleet
+
+    - name: Ensure NetBird agent is installed and running
+      ansible.builtin.include_role:
+        name: netbird
 
     - name: OS patching
       ansible.builtin.include_role:

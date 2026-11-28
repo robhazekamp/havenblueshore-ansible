@@ -1,0 +1,221 @@
+---
+# Ensure NetBird agent 0.84.0 is installed, enrolled, and connected, using
+# the per-client setup key fetched at run time from the client's portal URL
+# ({{ portal_url }}/netbird/setup-key.txt). Idempotent: when the client is
+# already connected nothing is installed or enrolled.
+#
+# The setup key is never logged (no_log on every task that reads or uses
+# it) and the key file is removed after enrollment. If the client has no
+# setup key in its portal directory yet (its NetBird instance is not
+# provisioned), the role logs a warning and skips — it must not fail the
+# recurring ansible-pull run, or OS patching (which runs after this role)
+# would never execute for that client.
+#
+# Identity detection (fixed Nov 28, 2026): NetBird 0.52+ stores the
+# enrolled identity as a profile in /var/lib/netbird/default.json on
+# Linux AND macOS — /etc/netbird/config.json is the pre-0.52 legacy path
+# and does not exist on a fresh 0.84 install, so checking only it made
+# the role miss an existing identity on macOS and try to re-enroll with
+# the setup key instead of reconnecting. Check both paths.
+- name: Check whether NetBird is already connected
+  ansible.builtin.command: netbird status
+  register: hb_netbird_status
+  failed_when: false
+  changed_when: false
+
+- name: Set NetBird connected fact
+  ansible.builtin.set_fact:
+    hb_netbird_connected: "{{ hb_netbird_status.rc == 0 and 'Connected' in hb_netbird_status.stdout }}"
+
+- name: Set NetBird package architecture
+  ansible.builtin.set_fact:
+    hb_netbird_arch: "{{ 'amd64' if ansible_facts.architecture == 'x86_64' else 'arm64' }}"
+
+- name: Check for an existing NetBird identity (current profile, 0.52+)
+  ansible.builtin.stat:
+    path: /var/lib/netbird/default.json
+  register: hb_netbird_profile
+  when: not hb_netbird_connected
+
+- name: Check for an existing NetBird identity (legacy config, pre-0.52)
+  ansible.builtin.stat:
+    path: /etc/netbird/config.json
+  register: hb_netbird_legacy_config
+  when: not hb_netbird_connected
+
+- name: Set NetBird existing-identity fact
+  ansible.builtin.set_fact:
+    hb_netbird_has_identity: "{{ hb_netbird_profile.stat.exists | default(false) or hb_netbird_legacy_config.stat.exists | default(false) }}"
+  when: not hb_netbird_connected
+
+- name: Reconnect with the existing identity
+  ansible.builtin.command: netbird up --management-url https://netbird.havenblueshore.cloud
+  register: hb_netbird_reconnect
+  failed_when: false
+  changed_when: false
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_has_identity
+
+- name: Recheck NetBird connection after reconnect
+  ansible.builtin.command: netbird status
+  register: hb_netbird_status2
+  failed_when: false
+  changed_when: false
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_has_identity
+
+- name: Update NetBird connected fact after reconnect
+  ansible.builtin.set_fact:
+    hb_netbird_connected: "{{ hb_netbird_status2.rc == 0 and 'Connected' in hb_netbird_status2.stdout }}"
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_has_identity
+
+- name: Prepare the NetBird work directory
+  ansible.builtin.file:
+    path: /tmp/haven-blueshore/netbird
+    state: directory
+    mode: "0755"
+  when: not hb_netbird_connected
+
+- name: Download the NetBird setup key from the client portal
+  ansible.builtin.get_url:
+    url: "{{ portal_url }}/netbird/setup-key.txt"
+    dest: /tmp/haven-blueshore/netbird/setup-key.txt
+    mode: "0600"
+  register: hb_netbird_key_dl
+  failed_when: false
+  no_log: true
+  when: not hb_netbird_connected
+
+- name: Check the NetBird setup key was downloaded
+  ansible.builtin.stat:
+    path: /tmp/haven-blueshore/netbird/setup-key.txt
+  register: hb_netbird_key_file
+
+- name: Warn when the client has no NetBird setup key yet
+  ansible.builtin.debug:
+    msg: "No NetBird setup key at {{ portal_url }}/netbird/setup-key.txt — skipping NetBird install (provision the client's NetBird instance first)."
+  when:
+    - not hb_netbird_connected
+    - not hb_netbird_key_file.stat.exists
+
+- name: Read the NetBird setup key
+  ansible.builtin.slurp:
+    src: /tmp/haven-blueshore/netbird/setup-key.txt
+  register: hb_netbird_key_b64
+  no_log: true
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+
+- name: Set NetBird setup key fact
+  ansible.builtin.set_fact:
+    hb_netbird_key: "{{ hb_netbird_key_b64.content | b64decode | trim }}"
+  no_log: true
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+
+- name: Download the NetBird package (Debian/Ubuntu)
+  ansible.builtin.get_url:
+    url: "{{ portal_url }}/netbird/linux/netbird_0.84.0_linux_{{ hb_netbird_arch }}.deb"
+    dest: /tmp/haven-blueshore/netbird/netbird.deb
+    mode: "0644"
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+    - ansible_facts.pkg_mgr == "apt"
+
+- name: Install the NetBird package (Debian/Ubuntu)
+  ansible.builtin.apt:
+    deb: /tmp/haven-blueshore/netbird/netbird.deb
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+    - ansible_facts.pkg_mgr == "apt"
+
+- name: Download the NetBird package (RHEL)
+  ansible.builtin.get_url:
+    url: "{{ portal_url }}/netbird/linux/netbird_0.84.0_linux_{{ hb_netbird_arch }}.rpm"
+    dest: /tmp/haven-blueshore/netbird/netbird.rpm
+    mode: "0644"
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+    - ansible_facts.pkg_mgr == "dnf"
+
+- name: Install the NetBird package (RHEL)
+  ansible.builtin.dnf:
+    name: /tmp/haven-blueshore/netbird/netbird.rpm
+    state: present
+    disable_gpg_check: true
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+    - ansible_facts.pkg_mgr == "dnf"
+
+- name: Download the NetBird package (macOS)
+  ansible.builtin.get_url:
+    url: "{{ portal_url }}/netbird/macos/netbird_0.84.0_darwin_{{ hb_netbird_arch }}.pkg"
+    dest: /tmp/haven-blueshore/netbird/netbird.pkg
+    mode: "0644"
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+    - ansible_facts.os_family == "Darwin"
+
+- name: Install the NetBird package (macOS)
+  ansible.builtin.command:
+    cmd: installer -pkg /tmp/haven-blueshore/netbird/netbird.pkg -target /
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+    - ansible_facts.os_family == "Darwin"
+
+- name: Ensure the NetBird daemon is running (Linux)
+  ansible.builtin.service:
+    name: netbird
+    state: started
+    enabled: true
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
+    - ansible_facts.system == "Linux"
+
+- name: Enroll NetBird and verify the connection
+  block:
+    - name: Enroll NetBird with the setup key
+      ansible.builtin.command: "netbird up --setup-key {{ hb_netbird_key }} --management-url https://netbird.havenblueshore.cloud"
+      no_log: true
+      failed_when: false
+      register: hb_netbird_enroll
+      changed_when: hb_netbird_enroll.rc == 0
+
+    - name: Wait for NetBird to connect
+      ansible.builtin.command: netbird status
+      register: hb_netbird_verify
+      until: "'Connected' in hb_netbird_verify.stdout"
+      retries: 20
+      delay: 3
+      failed_when: false
+      changed_when: false
+
+    - name: Report NetBird connection state
+      ansible.builtin.debug:
+        msg: "NetBird connected: {{ 'Connected' in hb_netbird_verify.stdout }}."
+  always:
+    - name: Remove the NetBird setup key file
+      ansible.builtin.file:
+        path: /tmp/haven-blueshore/netbird/setup-key.txt
+        state: absent
+
+    - name: Clear the NetBird setup key fact
+      ansible.builtin.set_fact:
+        hb_netbird_key: ""
+      no_log: true
+  when:
+    - not hb_netbird_connected
+    - hb_netbird_key_file.stat.exists
